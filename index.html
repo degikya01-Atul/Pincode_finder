@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fast Pincode Search | MOVIN & Courier Master</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen font-sans">
+
+  <!-- Header -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-10">
+    <div class="max-w-4xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-bold text-slate-900">Pincode Search</h1>
+        <p class="text-xs text-slate-500" id="statusText">Cache check ho raha hai...</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <button onclick="syncFromDrive(true)" class="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition">
+          Refresh Data
+        </button>
+        <button onclick="toggleSettings()" class="px-3 py-1.5 text-xs font-medium bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition">
+          API Settings
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-4xl mx-auto px-4 py-8">
+
+    <!-- Settings Modal/Panel -->
+    <div id="settingsPanel" class="hidden mb-6 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+      <label class="block text-sm font-medium text-slate-700 mb-1">Google Apps Script Web App URL</label>
+      <div class="flex gap-2">
+        <input type="url" id="apiUrlInput" placeholder="https://script.google.com/macros/s/XXXX/exec"
+          class="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+        <button onclick="saveApiUrl()" class="px-4 py-2 text-sm font-medium bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg">
+          Save & Sync
+        </button>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">
+        Local CSV se test karne ke liye:
+        <input type="file" id="csvFileInput" accept=".csv" class="ml-1 text-xs" onchange="handleLocalCSV(event)" />
+      </p>
+    </div>
+
+    <!-- Search Box -->
+    <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm mb-6">
+      <label for="pincodeInput" class="block text-sm font-medium text-slate-700 mb-2">6-Digit Pincode Enter Karein</label>
+      <div class="relative flex items-center">
+        <input type="text" id="pincodeInput" maxlength="6" inputmode="numeric" placeholder="e.g. 520001"
+          class="w-full px-4 py-3.5 text-lg font-semibold tracking-widest border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          oninput="onSearchInput(this.value)" />
+        <button onclick="clearSearch()" class="absolute right-3 text-xs text-slate-400 hover:text-slate-600 px-2 py-1">Clear</button>
+      </div>
+      <div class="mt-2 flex justify-between text-xs text-slate-500">
+        <span id="recordCount">0 records loaded</span>
+        <span id="searchTime"></span>
+      </div>
+    </div>
+
+    <!-- Results Container -->
+    <div id="results" class="space-y-4"></div>
+
+  </main>
+
+  <script>
+    // APNA APPS SCRIPT URL YAHAN PASTE KAREIN
+    const DEFAULT_API_URL = "https://script.google.com/macros/s/AKfycbyBWcEivuXPJ9IyWZ-qSn2eQIEpXTIIYio2prRP2hWEY0cBnfvQjOqoyC--GEeeHmuD/exec";
+
+    const DB_NAME = "PincodeSearchDB";
+    const STORE_NAME = "masterData";
+    const DB_KEY = "pincode_cache_v1";
+
+    let pincodeMap = new Map();
+    let totalRows = 0;
+
+    function getApiUrl() {
+      return localStorage.getItem("PINCODE_API_URL") || DEFAULT_API_URL;
+    }
+
+    function toggleSettings() {
+      const panel = document.getElementById("settingsPanel");
+      panel.classList.toggle("hidden");
+      document.getElementById("apiUrlInput").value = getApiUrl();
+    }
+
+    function saveApiUrl() {
+      const url = document.getElementById("apiUrlInput").value.trim();
+      if (!url) return alert("Valid Apps Script URL daalein.");
+      localStorage.setItem("PINCODE_API_URL", url);
+      toggleSettings();
+      syncFromDrive(true);
+    }
+
+    function clearSearch() {
+      const input = document.getElementById("pincodeInput");
+      input.value = "";
+      input.focus();
+      document.getElementById("results").innerHTML = "";
+      document.getElementById("searchTime").textContent = "";
+    }
+
+    // IndexedDB helpers
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveToCache(payload) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).put(payload, DB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function loadFromCache() {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const req = tx.objectStore(STORE_NAME).get(DB_KEY);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    // O(1) Hash Map Indexing
+    function buildIndex(headers, rows) {
+      pincodeMap = new Map();
+      const pinIdx = headers.indexOf("Pincode");
+      const fallbackIdx = pinIdx !== -1 ? pinIdx : headers.indexOf("Zip Codes Associated");
+
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const rawPin = String(row[fallbackIdx] || "").trim().replace(".0", "");
+        if (!rawPin) continue;
+
+        const record = {};
+        for (let j = 0; j < headers.length; j++) {
+          record[headers[j]] = row[j];
+        }
+
+        if (!pincodeMap.has(rawPin)) {
+          pincodeMap.set(rawPin, []);
+        }
+        pincodeMap.get(rawPin).push(record);
+      }
+
+      totalRows = rows.length;
+      document.getElementById("recordCount").textContent = `${totalRows.toLocaleString()} records indexed (${pincodeMap.size.toLocaleString()} unique pincodes)`;
+    }
+
+    async function syncFromDrive(forceRefresh = false) {
+      const statusEl = document.getElementById("statusText");
+      const apiUrl = getApiUrl();
+
+      if (!forceRefresh) {
+        try {
+          const cached = await loadFromCache();
+          if (cached && cached.headers && cached.rows) {
+            buildIndex(cached.headers, cached.rows);
+            const dt = new Date(cached.updatedAt).toLocaleString("en-IN");
+            statusEl.textContent = `Cache Ready (Last synced: ${dt})`;
+            return;
+          }
+        } catch (err) {
+          console.warn("Cache read error:", err);
+        }
+      }
+
+      if (!apiUrl) {
+        statusEl.textContent = "API Settings mein Apps Script URL daalein ya CSV upload karein.";
+        document.getElementById("settingsPanel").classList.remove("hidden");
+        return;
+      }
+
+      statusEl.textContent = "Google Drive se data sync ho raha hai...";
+      try {
+        const res = await fetch(apiUrl);
+        const json = await res.json();
+        if (json.headers && json.rows) {
+          buildIndex(json.headers, json.rows);
+          await saveToCache({
+            updatedAt: json.updatedAt || new Date().toISOString(),
+            headers: json.headers,
+            rows: json.rows
+          });
+          statusEl.textContent = `Live Synced (${new Date().toLocaleTimeString("en-IN")})`;
+        } else {
+          statusEl.textContent = "API response format sahi nahi hai.";
+        }
+      } catch (err) {
+        statusEl.textContent = "Sync fail hua. URL aur deployment permission check karein.";
+        console.error(err);
+      }
+    }
+
+    // Local CSV upload fallback
+    function handleLocalCSV(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async (e) => {
+        const text = e.target.result;
+        const lines = text.split(/\r?\n/).filter(l => l.trim());
+        const headers = parseCSVLine(lines[0]);
+        const rows = lines.slice(1).map(parseCSVLine);
+        buildIndex(headers, rows);
+        await saveToCache({ updatedAt: new Date().toISOString(), headers, rows });
+        document.getElementById("statusText").textContent = `Loaded from ${file.name}`;
+      };
+      reader.readAsText(file);
+    }
+
+    function parseCSVLine(line) {
+      const result = [];
+      let cur = "";
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+        else if (ch === '"') { inQuotes = !inQuotes; }
+        else if (ch === "," && !inQuotes) { result.push(cur.trim()); cur = ""; }
+        else { cur += ch; }
+      }
+      result.push(cur.trim());
+      return result;
+    }
+
+    // Instant Search
+    function onSearchInput(val) {
+      const clean = val.replace(/\D/g, "").slice(0, 6);
+      const input = document.getElementById("pincodeInput");
+      if (input.value !== clean) input.value = clean;
+
+      const resultsEl = document.getElementById("results");
+      const timeEl = document.getElementById("searchTime");
+
+      if (clean.length < 6) {
+        resultsEl.innerHTML = "";
+        timeEl.textContent = "";
+        return;
+      }
+
+      const t0 = performance.now();
+      const matches = pincodeMap.get(clean) || [];
+      const t1 = performance.now();
+      timeEl.textContent = `Fetched in ${(t1 - t0).toFixed(2)} ms`;
+
+      if (matches.length === 0) {
+        resultsEl.innerHTML = `
+          <div class="bg-white p-6 rounded-2xl border border-rose-200 text-center">
+            <p class="text-rose-600 font-semibold">Pincode ${clean} nahi mila</p>
+            <p class="text-xs text-slate-500 mt-1">Ye pincode master sheet mein available nahi hai.</p>
+          </div>`;
+        return;
+      }
+
+      resultsEl.innerHTML = matches.map(m => {
+        const service = m["Serviceability"] || "Serviceable";
+        const isServiceable = String(service).toLowerCase().includes("service");
+        return `
+          <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
+              <div class="flex items-center gap-2">
+                <span class="text-lg font-bold text-slate-900">${m["Pincode"] || clean}</span>
+                <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-indigo-50 text-indigo-700">${m["Courier"] || "MOVIN"}</span>
+              </div>
+              <span class="px-2.5 py-1 text-xs font-semibold rounded-full ${isServiceable ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}">
+                ${service}
+              </span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
+              <div><p class="text-xs text-slate-400">City</p><p class="font-medium">${m["City"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">State</p><p class="font-medium">${m["State"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Branch</p><p class="font-medium">${m["Branch Name"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Express EOD</p><p class="font-medium">${m["Express EOD"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Standard Premium</p><p class="font-medium">${m["Standard Premium"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Express EZ</p><p class="font-medium">${m["Express EZ"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Extended Area Zone</p><p class="font-medium">${m["Extended Area Zone"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Del Lead Time</p><p class="font-medium">${m["Del Lead Time"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Remark</p><p class="font-medium">${m["Remark"] || "-"}</p></div>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    // Boot
+    syncFromDrive(false);
+  </script>
+</body>
+</html>
