@@ -10,14 +10,9 @@
 
   <!-- Header -->
   <header class="bg-white border-b border-slate-200 sticky top-0 z-10">
-    <div class="max-w-4xl mx-auto px-4 py-4 flex items-center justify-between gap-3">
-      <div>
-        <h1 class="text-xl font-bold text-slate-900">Pincode Search</h1>
-        <p class="text-xs text-slate-500" id="statusText">Data load ho raha hai...</p>
-      </div>
-      <button onclick="syncFromDrive(true)" class="px-3.5 py-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition">
-        Refresh Data
-      </button>
+    <div class="max-w-4xl mx-auto px-4 py-4">
+      <h1 class="text-xl font-bold text-slate-900">Pincode Search</h1>
+      <p class="text-xs text-slate-500" id="statusText">Loading data...</p>
     </div>
   </header>
 
@@ -25,9 +20,239 @@
 
     <!-- Search Box -->
     <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm mb-6">
-      <label for="pincodeInput" class="block text-sm font-medium text-slate-700 mb-2">6-Digit Pincode Enter Karein</label>
+      <label for="pincodeInput" class="block text-sm font-medium text-slate-700 mb-2">Enter 6-Digit Pincode</label>
       <div class="relative flex items-center">
-        <input type="text" id="pincodeInput" maxlength="6" inputmode="numeric" placeholder="e.g. 110001 ya 520001"
+        <input type="text" id="pincodeInput" maxlength="6" inputmode="numeric" placeholder="e.g. 110001 or 520001"
           class="w-full px-4 py-3.5 text-lg font-semibold tracking-widest border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
           oninput="onSearchInput(this.value)" />
-        <button onclick="clearSearch()" class="absolute right-3 text-xs text-slate-400 hover:text-slate-600 px-2
+        <button onclick="clearSearch()" class="absolute right-3 text-xs text-slate-400 hover:text-slate-600 px-2 py-1">Clear</button>
+      </div>
+      <div class="mt-2 flex justify-between text-xs text-slate-500">
+        <span id="recordCount">0 records loaded</span>
+        <span id="searchTime"></span>
+      </div>
+    </div>
+
+    <!-- Results Container -->
+    <div id="results" class="space-y-4"></div>
+
+  </main>
+
+  <script>
+    const API_URL = "https://script.google.com/macros/s/AKfycbxoqPLp8xpP6HXzbJcr4ncxFGo_XXodk-BIdrRWz32OOugwy7uwevXlxuKHITVSbiA7YQ/exec";
+
+    const DB_NAME = "PincodeSearchDB";
+    const STORE_NAME = "masterData";
+    const DB_KEY = "pincode_cache_v7";
+
+    let pincodeMap = new Map();
+
+    function clearSearch() {
+      const input = document.getElementById("pincodeInput");
+      input.value = "";
+      input.focus();
+      document.getElementById("results").innerHTML = "";
+      document.getElementById("searchTime").textContent = "";
+    }
+
+    // IndexedDB helpers
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveToCache(payload) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).put(payload, DB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function loadFromCache() {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const req = tx.objectStore(STORE_NAME).get(DB_KEY);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    // O(1) Hash Map Indexing
+    function buildIndex(headers, rows) {
+      pincodeMap = new Map();
+      const lowerHeaders = headers.map(h => String(h).trim().toLowerCase());
+      let pinIdx = lowerHeaders.findIndex(h =>
+        h === "pincode" || h === "pin code" || h === "pin" || h.includes("zip")
+      );
+      if (pinIdx === -1) pinIdx = 0;
+
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const rawPin = String(row[pinIdx] || "").trim().replace(/\.0$/, "");
+        if (!rawPin) continue;
+
+        const record = {};
+        for (let j = 0; j < headers.length; j++) {
+          record[headers[j]] = row[j];
+        }
+
+        if (!pincodeMap.has(rawPin)) {
+          pincodeMap.set(rawPin, []);
+        }
+        pincodeMap.get(rawPin).push(record);
+      }
+
+      document.getElementById("recordCount").textContent =
+        `${rows.length.toLocaleString()} records indexed (${pincodeMap.size.toLocaleString()} unique pincodes)`;
+    }
+
+    // CORS-free JSONP Fetcher for Google Apps Script
+    function fetchJSONP(url) {
+      return new Promise((resolve, reject) => {
+        const cbName = "pincodeCallback_" + Date.now();
+        const script = document.createElement("script");
+        const sep = url.includes("?") ? "&" : "?";
+
+        const timeout = setTimeout(() => {
+          cleanup();
+          reject(new Error("Request timed out. Please reload the page."));
+        }, 25000);
+
+        function cleanup() {
+          clearTimeout(timeout);
+          delete window[cbName];
+          if (script.parentNode) script.parentNode.removeChild(script);
+        }
+
+        window[cbName] = (data) => {
+          cleanup();
+          resolve(data);
+        };
+
+        script.onerror = () => {
+          cleanup();
+          reject(new Error("Failed to load data. Please check deployment permissions."));
+        };
+
+        script.src = `${url}${sep}callback=${cbName}&t=${Date.now()}`;
+        document.body.appendChild(script);
+      });
+    }
+
+    async function syncFromDrive() {
+      const statusEl = document.getElementById("statusText");
+
+      try {
+        const cached = await loadFromCache();
+        if (cached && cached.headers && cached.rows) {
+          buildIndex(cached.headers, cached.rows);
+          const dt = new Date(cached.updatedAt).toLocaleString("en-IN");
+          statusEl.textContent = `Ready (Last synced: ${dt})`;
+          return;
+        }
+      } catch (err) {
+        console.warn("Cache read error:", err);
+      }
+
+      statusEl.textContent = "Syncing data from Google Drive...";
+      try {
+        const json = await fetchJSONP(API_URL);
+
+        if (json && json.headers && json.rows) {
+          buildIndex(json.headers, json.rows);
+          await saveToCache({
+            updatedAt: json.updatedAt || new Date().toISOString(),
+            headers: json.headers,
+            rows: json.rows
+          });
+          statusEl.textContent = `Synced (${new Date().toLocaleTimeString("en-IN")})`;
+        } else {
+          statusEl.textContent = (json && json.message) ? `Error: ${json.message}` : "Invalid data format received.";
+        }
+      } catch (err) {
+        statusEl.textContent = `Sync failed: ${err.message}`;
+        console.error(err);
+      }
+    }
+
+    // Instant Search
+    function onSearchInput(val) {
+      const clean = val.replace(/\D/g, "").slice(0, 6);
+      const input = document.getElementById("pincodeInput");
+      if (input.value !== clean) input.value = clean;
+
+      const resultsEl = document.getElementById("results");
+      const timeEl = document.getElementById("searchTime");
+
+      if (clean.length < 6) {
+        resultsEl.innerHTML = "";
+        timeEl.textContent = "";
+        return;
+      }
+
+      const t0 = performance.now();
+      const matches = pincodeMap.get(clean) || [];
+      const t1 = performance.now();
+      timeEl.textContent = `Fetched in ${(t1 - t0).toFixed(2)} ms`;
+
+      if (matches.length === 0) {
+        resultsEl.innerHTML = `
+          <div class="bg-white p-6 rounded-2xl border border-rose-200 text-center">
+            <p class="text-rose-600 font-semibold">Pincode ${clean} not found</p>
+            <p class="text-xs text-slate-500 mt-1">This pincode is not available in the master sheet.</p>
+          </div>`;
+        return;
+      }
+
+      resultsEl.innerHTML = matches.map(m => {
+        const courier = String(m["Courier"] || "MOVIN").toUpperCase();
+        const isBlueDart = courier.includes("BLUE");
+        const service = m["Serviceability"] || "Serviceable";
+        const isODA = String(service).toLowerCase().includes("oda") || String(service).toLowerCase().includes("edl");
+
+        return `
+          <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
+              <div class="flex items-center gap-2">
+                <span class="text-lg font-bold text-slate-900">${m["Pincode"] || clean}</span>
+                <span class="px-2.5 py-0.5 text-xs font-semibold rounded-full ${isBlueDart ? "bg-sky-50 text-sky-700" : "bg-indigo-50 text-indigo-700"}">
+                  ${courier}
+                </span>
+              </div>
+              <span class="px-2.5 py-1 text-xs font-semibold rounded-full ${isODA ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}">
+                ${service}
+              </span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
+              <div><p class="text-xs text-slate-400">City</p><p class="font-medium">${m["City"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">State</p><p class="font-medium">${m["State"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Branch</p><p class="font-medium">${m["Branch Name"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Air</p><p class="font-medium">${m["Air"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Surface</p><p class="font-medium">${m["Surface"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Region</p><p class="font-medium">${m["Region"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Zone</p><p class="font-medium">${m["Zone"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">EDL Distance</p><p class="font-medium">${m["EDL Distance"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Add TAT</p><p class="font-medium">${m["Add TAT"] || "-"}</p></div>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    // Boot
+    syncFromDrive();
+  </script>
+</body>
+</html>
