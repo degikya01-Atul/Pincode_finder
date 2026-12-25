@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Fast Pincode Search | MOVIN & Courier Master</title>
+  <title>Fast Pincode Search | MOVIN & Blue Dart</title>
   <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-slate-50 text-slate-800 min-h-screen font-sans">
@@ -15,7 +15,7 @@
         <h1 class="text-xl font-bold text-slate-900">Pincode Search</h1>
         <p class="text-xs text-slate-500" id="statusText">Data load ho raha hai...</p>
       </div>
-      <button onclick="syncFromDrive(true)" class="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition">
+      <button onclick="syncFromDrive(true)" class="px-3.5 py-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg transition">
         Refresh Data
       </button>
     </div>
@@ -27,7 +27,7 @@
     <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm mb-6">
       <label for="pincodeInput" class="block text-sm font-medium text-slate-700 mb-2">6-Digit Pincode Enter Karein</label>
       <div class="relative flex items-center">
-        <input type="text" id="pincodeInput" maxlength="6" inputmode="numeric" placeholder="e.g. 110020"
+        <input type="text" id="pincodeInput" maxlength="6" inputmode="numeric" placeholder="e.g. 110001 ya 520001"
           class="w-full px-4 py-3.5 text-lg font-semibold tracking-widest border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
           oninput="onSearchInput(this.value)" />
         <button onclick="clearSearch()" class="absolute right-3 text-xs text-slate-400 hover:text-slate-600 px-2 py-1">Clear</button>
@@ -48,7 +48,7 @@
 
     const DB_NAME = "PincodeSearchDB";
     const STORE_NAME = "masterData";
-    const DB_KEY = "pincode_cache_v3";
+    const DB_KEY = "pincode_cache_v5";
 
     let pincodeMap = new Map();
 
@@ -98,12 +98,15 @@
     // O(1) Hash Map Indexing
     function buildIndex(headers, rows) {
       pincodeMap = new Map();
-      const pinIdx = headers.indexOf("Pincode");
-      const fallbackIdx = pinIdx !== -1 ? pinIdx : headers.indexOf("Zip Codes Associated");
+      const lowerHeaders = headers.map(h => String(h).trim().toLowerCase());
+      let pinIdx = lowerHeaders.findIndex(h =>
+        h === "pincode" || h === "pin code" || h === "pin" || h.includes("zip")
+      );
+      if (pinIdx === -1) pinIdx = 0;
 
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
-        const rawPin = String(row[fallbackIdx] || "").trim().replace(".0", "");
+        const rawPin = String(row[pinIdx] || "").trim().replace(/\.0$/, "");
         if (!rawPin) continue;
 
         const record = {};
@@ -119,6 +122,39 @@
 
       document.getElementById("recordCount").textContent =
         `${rows.length.toLocaleString()} records indexed (${pincodeMap.size.toLocaleString()} unique pincodes)`;
+    }
+
+    // CORS-free JSONP Fetcher for Google Apps Script
+    function fetchJSONP(url) {
+      return new Promise((resolve, reject) => {
+        const cbName = "pincodeCallback_" + Date.now();
+        const script = document.createElement("script");
+        const sep = url.includes("?") ? "&" : "?";
+
+        const timeout = setTimeout(() => {
+          cleanup();
+          reject(new Error("Request timeout. Thodi der baad dubara Refresh Data dabayein."));
+        }, 25000);
+
+        function cleanup() {
+          clearTimeout(timeout);
+          delete window[cbName];
+          if (script.parentNode) script.parentNode.removeChild(script);
+        }
+
+        window[cbName] = (data) => {
+          cleanup();
+          resolve(data);
+        };
+
+        script.onerror = () => {
+          cleanup();
+          reject(new Error("Script load nahi hua. Apps Script mein 'Anyone' access check karein."));
+        };
+
+        script.src = `${url}${sep}callback=${cbName}&t=${Date.now()}`;
+        document.body.appendChild(script);
+      });
     }
 
     async function syncFromDrive(forceRefresh = false) {
@@ -140,11 +176,9 @@
 
       statusEl.textContent = "Google Drive se data sync ho raha hai...";
       try {
-        const res = await fetch(API_URL, { redirect: "follow" });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
+        const json = await fetchJSONP(API_URL);
 
-        if (json.headers && json.rows) {
+        if (json && json.headers && json.rows) {
           buildIndex(json.headers, json.rows);
           await saveToCache({
             updatedAt: json.updatedAt || new Date().toISOString(),
@@ -153,10 +187,10 @@
           });
           statusEl.textContent = `Live Synced (${new Date().toLocaleTimeString("en-IN")})`;
         } else {
-          statusEl.textContent = "Data format sahi nahi mila.";
+          statusEl.textContent = (json && json.message) ? `Error: ${json.message}` : "Data format sahi nahi mila.";
         }
       } catch (err) {
-        statusEl.textContent = "Sync fail hua. Deployment mein 'Anyone' access check karein.";
+        statusEl.textContent = `Sync fail: ${err.message}`;
         console.error(err);
       }
     }
@@ -191,16 +225,21 @@
       }
 
       resultsEl.innerHTML = matches.map(m => {
+        const courier = String(m["Courier"] || "MOVIN").toUpperCase();
+        const isBlueDart = courier.includes("BLUE");
         const service = m["Serviceability"] || "Serviceable";
-        const isServiceable = String(service).toLowerCase().includes("service");
+        const isODA = String(service).toLowerCase().includes("oda") || String(service).toLowerCase().includes("edl");
+
         return `
           <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
             <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
               <div class="flex items-center gap-2">
                 <span class="text-lg font-bold text-slate-900">${m["Pincode"] || clean}</span>
-                <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-indigo-50 text-indigo-700">${m["Courier"] || "MOVIN"}</span>
+                <span class="px-2.5 py-0.5 text-xs font-semibold rounded-full ${isBlueDart ? "bg-sky-50 text-sky-700" : "bg-indigo-50 text-indigo-700"}">
+                  ${courier}
+                </span>
               </div>
-              <span class="px-2.5 py-1 text-xs font-semibold rounded-full ${isServiceable ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}">
+              <span class="px-2.5 py-1 text-xs font-semibold rounded-full ${isODA ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"}">
                 ${service}
               </span>
             </div>
@@ -208,12 +247,12 @@
               <div><p class="text-xs text-slate-400">City</p><p class="font-medium">${m["City"] || "-"}</p></div>
               <div><p class="text-xs text-slate-400">State</p><p class="font-medium">${m["State"] || "-"}</p></div>
               <div><p class="text-xs text-slate-400">Branch</p><p class="font-medium">${m["Branch Name"] || "-"}</p></div>
-              <div><p class="text-xs text-slate-400">Express EOD</p><p class="font-medium">${m["Express EOD"] || "-"}</p></div>
-              <div><p class="text-xs text-slate-400">Standard Premium</p><p class="font-medium">${m["Standard Premium"] || "-"}</p></div>
-              <div><p class="text-xs text-slate-400">Express EZ</p><p class="font-medium">${m["Express EZ"] || "-"}</p></div>
-              <div><p class="text-xs text-slate-400">Extended Area Zone</p><p class="font-medium">${m["Extended Area Zone"] || "-"}</p></div>
-              <div><p class="text-xs text-slate-400">Del Lead Time</p><p class="font-medium">${m["Del Lead Time"] || "-"}</p></div>
-              <div><p class="text-xs text-slate-400">Remark</p><p class="font-medium">${m["Remark"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Air</p><p class="font-medium">${m["Air"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Surface</p><p class="font-medium">${m["Surface"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Region</p><p class="font-medium">${m["Region"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Zone</p><p class="font-medium">${m["Zone"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">EDL Distance</p><p class="font-medium">${m["EDL Distance"] || "-"}</p></div>
+              <div><p class="text-xs text-slate-400">Add TAT</p><p class="font-medium">${m["Add TAT"] || "-"}</p></div>
             </div>
           </div>`;
       }).join("");
